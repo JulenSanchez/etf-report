@@ -1252,6 +1252,117 @@ def _build_ma_trend_cache(period):
     return result
 
 
+def _build_regime_broadcast(ma_period, bull_pos, bear_pos):
+    """Build 牛熊转换播报 data for Tuner bottom bar (REQ-403).
+
+    分界线 = 前 (N-1) 周收盘均值（N = ma_period），即「本周收盘 = MA_N」的临界点。
+    🐻/🐂 用 merge_asof 锁死后的 above（实际生效 regime，周内锁在上周五）；
+    👇/👆（ma_rising）与距离（distance_pct）实时 —— 直接对含盘中价的周线序列算，
+    绕过 build_ma_trend_cache 的 merge_asof 周内锁死。
+    """
+    daily = _get_benchmark_daily_with_cache("510300")
+    if daily is None or len(daily) < 2:
+        daily = CACHE.get("hs300_daily_df")
+    if daily is None or len(daily) < 2:
+        return None
+
+    weekly = build_hs300_weekly(daily)
+    if weekly is None or len(weekly) < 2:
+        return None
+
+    ma_col = "ma{}".format(ma_period)
+    w = weekly.copy()
+    w[ma_col] = w["close"].rolling(ma_period, min_periods=max(ma_period // 2, 5)).mean()
+    w = w.dropna(subset=[ma_col])
+    if len(w) < 2:
+        return None
+
+    last_close = float(w["close"].iloc[-1])
+    last_ma = float(w[ma_col].iloc[-1])
+    prev_ma = float(w[ma_col].iloc[-2])
+    above = last_close >= last_ma
+    ma_rising = last_ma > prev_ma
+
+    boundary = None
+    if len(w) >= ma_period:
+        boundary = float(w["close"].iloc[-ma_period:-1].mean())
+
+    distance_pct = None
+    if boundary:
+        distance_pct = round((last_close / boundary - 1.0) * 100.0, 2)
+
+    # 锁死 regime：merge_asof 后的 above（周内 = 上周五，周五 = 本周）
+    lock_cache = build_ma_trend_cache(daily, weekly, ma_period) or {}
+    above_map = lock_cache.get("above", {})
+    last_date = daily["date"].iloc[-1].strftime("%Y-%m-%d")
+    locked_above = above_map.get(last_date, bool(above))
+
+    indices = []
+    for bm_code, bm_name in (("510050", "上证50"), ("510300", "沪深300"),
+                              ("510500", "中证500"), ("159915", "创业板指")):
+        bm_daily = _get_benchmark_daily_with_cache(bm_code)
+        if bm_daily is None or len(bm_daily) < 2:
+            continue
+        cur = float(bm_daily["close"].iloc[-1])
+        prev = float(bm_daily["close"].iloc[-2])
+        chg = round((cur / prev - 1.0) * 100.0, 2) if prev > 0 else None
+        indices.append({"code": bm_code, "name": bm_name,
+                        "value": round(cur, 2), "change_pct": chg})
+
+    return {
+        "hs300": {
+            "value": round(last_close, 2),
+            "regime": "bull" if locked_above else "bear",
+            "above": bool(above),
+            "ma_rising": bool(ma_rising),
+            "boundary": round(boundary, 2) if boundary else None,
+            "distance_pct": distance_pct,
+            "ma_period": int(ma_period),
+            "bull_pos": bull_pos,
+            "bear_pos": bear_pos,
+        },
+        "indices": indices,
+    }
+
+
+def _build_regime_series(ma_period):
+    """Build daily regime (above) + distance-to-boundary series for NAV chart overlay (REQ-403).
+
+    Both series are historical "locked" values (merge_asof onto the last completed weekly bar),
+    aligned to HS300 daily dates. distance = (close / boundary − 1) × 100, where boundary =
+    mean of last (N−1) weekly closes. distance ≥ 0 ⟺ above（穿越 0 轴即牛熊切换点）.
+    """
+    daily = _get_benchmark_daily_with_cache("510300")
+    if daily is None or len(daily) < 2:
+        daily = CACHE.get("hs300_daily_df")
+    if daily is None or len(daily) < 2:
+        return None
+
+    weekly = build_hs300_weekly(daily)
+    if weekly is None or len(weekly) < 2:
+        return None
+
+    w = weekly.copy()
+    w["boundary"] = w["close"].shift(1).rolling(ma_period - 1, min_periods=ma_period - 1).mean()
+    w["distance"] = (w["close"] / w["boundary"] - 1.0) * 100.0
+    w = w.dropna(subset=["distance"]).sort_values("date")
+
+    d = daily[["date"]].copy().sort_values("date")
+    merged = pd.merge_asof(d, w[["date", "distance"]], on="date", direction="backward")
+    dates = merged["date"].dt.strftime("%Y-%m-%d").tolist()
+    distance = [round(float(x), 2) if pd.notna(x) else None for x in merged["distance"]]
+
+    lock = build_ma_trend_cache(daily, weekly, ma_period) or {}
+    above_map = lock.get("above", {})
+
+    return {
+        "dates": dates,
+        "above": [bool(above_map.get(dt, False)) for dt in dates],
+        "distance": distance,
+        "ma_period": int(ma_period),
+    }
+
+
 def _precompute_valuation_scores():
     """Compute F4 valuation scores from local CSV + anchors (no network).
     Score = 100 - historical_percentile (low valuation = high score)."""
@@ -1974,8 +2085,11 @@ def index():
     skeleton = (ASSETS_DIR / "tuner.html").read_text(encoding="utf-8")
     left = (ASSETS_DIR / "tuner-left.html").read_text(encoding="utf-8")
     right = (ASSETS_DIR / "tuner-right.html").read_text(encoding="utf-8")
+    screening = (ASSETS_DIR / "tuner-screening.html").read_text(encoding="utf-8")
     right = right.replace("{DM_ANOMALY_THRESHOLD_PCT}", str(int(DM_ANOMALY_THRESHOLD * 100)))
-    html = skeleton.replace("<!-- LEFT_PANEL -->", left).replace("<!-- RIGHT_PANEL -->", right)
+    html = (skeleton.replace("<!-- LEFT_PANEL -->", left)
+                    .replace("<!-- RIGHT_PANEL -->", right)
+                    .replace("<!-- SCREENING_PANEL -->", screening))
     from flask import make_response
     resp = make_response(html)
     resp.headers["Content-Type"] = "text/html; charset=utf-8"
@@ -2115,6 +2229,173 @@ def api_debug_data_state():
         "csv_samples": samples,
         "merged_samples": merged_samples,
     })
+
+
+@app.route("/api/regime_broadcast")
+def api_regime_broadcast():
+    """REQ-403: 牛熊转换播报。返回 HS300 当前值/regime/MA趋势/转牛分界线 + 四大宽基指数。
+
+    当前生效参数（ma_trend_period / ma_bull_pos / ma_bear_pos）可通过 query 覆盖，
+    默认取 gam-0（DEFAULT_PRESET）。前端拉取时把 Tuner 当前滑块值传过来即可联动。
+    """
+    guard = _require_ready()
+    if guard:
+        return guard
+    try:
+        cfg = CACHE.get("cfg") or load_config()
+        presets = qc.build_presets_response(cfg)
+        gam0 = presets.get(qc.DEFAULT_PRESET, {}) or {}
+
+        ma_period = int(request.args.get("ma_trend_period") or gam0.get("ma_trend_period", 18))
+        bull_pos = float(request.args.get("ma_bull_pos") or gam0.get("ma_bull_pos", 1.8))
+        bear_pos = float(request.args.get("ma_bear_pos") or gam0.get("ma_bear_pos", 1.0))
+
+        data = _build_regime_broadcast(ma_period, bull_pos, bear_pos)
+        if data is None:
+            return jsonify({"ok": False, "error": "HS300 benchmark data not available"}), 404
+
+        ic = CACHE.get("intraday_cache", {})
+        data["ok"] = True
+        data["is_intraday"] = bool(ic.get("510300")) and not _is_post_market()
+        data["data_time"] = ic.get("510300", {}).get("time") or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        return jsonify(data)
+    except Exception as e:
+        return jsonify({"ok": False, "error": "{}: {}".format(type(e).__name__, e)}), 500
+
+
+@app.route("/api/regime_series")
+def api_regime_series():
+    """REQ-403: 历史牛熊 regime + 距分界线距离序列（日线粒度），用于 NAV 图背景色带 + 副曲线。
+
+    与 /api/regime_broadcast（今日实时单点）互补；本接口返回历史"锁死值"序列。
+    """
+    guard = _require_ready()
+    if guard:
+        return guard
+    try:
+        cfg = CACHE.get("cfg") or load_config()
+        presets = qc.build_presets_response(cfg)
+        gam0 = presets.get(qc.DEFAULT_PRESET, {}) or {}
+        ma_period = int(request.args.get("ma_trend_period") or gam0.get("ma_trend_period", 18))
+
+        data = _build_regime_series(ma_period)
+        if data is None:
+            return jsonify({"ok": False, "error": "HS300 benchmark data not available"}), 404
+        data["ok"] = True
+        return jsonify(data)
+    except Exception as e:
+        return jsonify({"ok": False, "error": "{}: {}".format(type(e).__name__, e)}), 500
+
+
+# ── REQ-404: 筛选流迁入 Tuner（子进程执行 scan_etf_universe.py --json） ──
+SCREENING_RESULT_PATH = DATA_DIR / "screening" / "last_result.json"
+SCREENING_PROGRESS_PATH = DATA_DIR / "screening" / "last_progress.json"
+SCREENING_LOG_PATH = DATA_DIR / "screening" / "last_run.log"
+_SCREENING_RUNNING = False
+_SCREENING_LOCK = threading.Lock()
+
+
+def _load_screening_result():
+    if not SCREENING_RESULT_PATH.exists():
+        return None
+    with SCREENING_RESULT_PATH.open("r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def _screening_run_subprocess(force_refresh, task_id):
+    """Run scan_etf_universe.py --json in a subprocess; mark TASK_STORE on completion.
+
+    子进程隔离 py_mini_racer(V8)/akshare，筛选崩溃不会拖垮长驻 Flask 服务。
+    脚本自行写 last_progress.json / last_result.json，本线程只在结束时收口状态。
+    """
+    global _SCREENING_RUNNING
+    cmd = [sys.executable, str(SCRIPTS_DIR / "scan_etf_universe.py"), "--json"]
+    if force_refresh:
+        cmd.append("--force-refresh")
+    try:
+        SCREENING_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with SCREENING_LOG_PATH.open("w", encoding="utf-8") as logf:
+            proc = subprocess.Popen(cmd, cwd=str(PROJECT_ROOT),
+                                    stdout=logf, stderr=subprocess.STDOUT)
+        rc = proc.wait()
+        if rc == 0:
+            _task_done(task_id, result=_load_screening_result())
+            print(f"  [Screening] task {task_id} done (rc=0)")
+        else:
+            tail = ""
+            try:
+                tail = SCREENING_LOG_PATH.read_text(encoding="utf-8", errors="replace")[-2000:]
+            except Exception:
+                pass
+            _task_done(task_id, error=f"筛选失败 (exit={rc})\n{tail}")
+            print(f"  [Screening] task {task_id} failed (rc={rc})")
+    except Exception as e:
+        _task_done(task_id, error=f"{type(e).__name__}: {e}")
+        print(f"  [Screening] task {task_id} exception: {e}")
+    finally:
+        with _SCREENING_LOCK:
+            _SCREENING_RUNNING = False
+
+
+@app.route("/api/screening/run", methods=["POST"])
+def api_screening_run():
+    global _SCREENING_RUNNING
+    if CACHE.get("readonly"):
+        return jsonify({"error": "readonly mode — screening disabled"}), 403
+    with _SCREENING_LOCK:
+        if _SCREENING_RUNNING:
+            return jsonify({"error": "已有筛选任务在运行"}), 409
+        _SCREENING_RUNNING = True
+    body = request.json or {}
+    force_refresh = bool(body.get("force_refresh", False))
+    task_id = "screening-" + str(int(time.time()))
+    # Reset stale progress from any previous run, so the frontend doesn't flash "完成 100%".
+    try:
+        SCREENING_PROGRESS_PATH.unlink(missing_ok=True)
+    except Exception:
+        pass
+    _task_start(task_id, 100, "启动筛选...")
+    threading.Thread(target=_screening_run_subprocess,
+                     args=(force_refresh, task_id), daemon=True).start()
+    return jsonify({"task_id": task_id})
+
+
+@app.route("/api/screening/progress/<task_id>")
+def api_screening_progress(task_id):
+    with TASK_LOCK:
+        task = TASK_STORE.get(task_id)
+    if not task:
+        return jsonify({"status": "not_found"}), 404
+    progress = {}
+    if SCREENING_PROGRESS_PATH.exists():
+        try:
+            progress = json.loads(SCREENING_PROGRESS_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            progress = {}
+    resp = {k: v for k, v in task.items() if k != "result"}
+    resp["progress"] = progress
+    return jsonify(resp)
+
+
+@app.route("/api/screening/result/<task_id>")
+def api_screening_result(task_id):
+    with TASK_LOCK:
+        task = TASK_STORE.get(task_id)
+    if not task:
+        return jsonify({"status": "not_found"}), 404
+    if task["status"] == "running":
+        return jsonify({"status": "running", "pct": task["pct"]}), 202
+    if task["status"] == "error":
+        return jsonify({"status": "error", "message": task["message"]}), 500
+    return jsonify({"status": "done", "result": task.get("result")})
+
+
+@app.route("/api/screening/last")
+def api_screening_last():
+    result = _load_screening_result()
+    if result is None:
+        return jsonify({"ok": False, "error": "尚无筛选结果，请先运行"}), 404
+    return jsonify({"ok": True, "result": result})
 
 
 # ── REQ-263a: snapshot intraday cache to disk ──
