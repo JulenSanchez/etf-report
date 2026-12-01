@@ -571,6 +571,10 @@ def _sina_batch_append(cfg, date_str, rt_prices):
     if not __import__('re').match(r'^\d{4}-\d{2}-\d{2}$', str(date_str)):
         print(f"  [Sina] REFUSED: date_str is not a valid date: {date_str}")
         return 0, uni_count, 0, len(BM_CODES)
+    # Defense-in-depth: refuse to write non-trading-day (weekend/holiday) rows
+    if not is_trading_day(datetime.strptime(str(date_str), "%Y-%m-%d")):
+        print(f"  [Sina] REFUSED: {date_str} is not a trading day")
+        return 0, uni_count, 0, len(BM_CODES)
     # Audit log
     log_path = DATA_DIR / ".sina_write_log.txt"
     log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -912,7 +916,7 @@ def refresh_data():
     # If it succeeds, gap detection below uses prev_td (yesterday) as the target, so only
     # ETFs with multi-day gaps trigger Tencent.  If Sina fails, Tencent fills everything.
     prev_td = last_trading_day(now) if post_market else None
-    if post_market:
+    if post_market and trading:
         now_minutes = now.hour * 60 + now.minute
         if now_minutes >= COOL_OFF_TIME:
             print(f"  [Refresh] Post-market — trying Sina fast path...")
@@ -1347,10 +1351,16 @@ def _build_regime_series(ma_period):
     w["distance"] = (w["close"] / w["boundary"] - 1.0) * 100.0
     w = w.dropna(subset=["distance"]).sort_values("date")
 
+    # boundary 的累计收益%线（base 100 on first daily close），供前端画「MA 线」对齐黄线。
+    # 覆盖全程（无冷启动），因为 boundary 基于全历史周线计算。
+    anchor = float(daily["close"].iloc[0])
+    w["boundary_pct"] = w["boundary"] / anchor * 100.0
+
     d = daily[["date"]].copy().sort_values("date")
-    merged = pd.merge_asof(d, w[["date", "distance"]], on="date", direction="backward")
+    merged = pd.merge_asof(d, w[["date", "distance", "boundary_pct"]], on="date", direction="backward")
     dates = merged["date"].dt.strftime("%Y-%m-%d").tolist()
     distance = [round(float(x), 2) if pd.notna(x) else None for x in merged["distance"]]
+    boundary_pct = [round(float(x), 2) if pd.notna(x) else None for x in merged["boundary_pct"]]
 
     lock = build_ma_trend_cache(daily, weekly, ma_period) or {}
     above_map = lock.get("above", {})
@@ -1359,6 +1369,7 @@ def _build_regime_series(ma_period):
         "dates": dates,
         "above": [bool(above_map.get(dt, False)) for dt in dates],
         "distance": distance,
+        "boundary_pct": boundary_pct,
         "ma_period": int(ma_period),
     }
 
