@@ -335,7 +335,7 @@ def _fetch_sina_realtime(cfg):
             opn = float(data[1]) if data[1] else 0
             prev = float(data[2]) if data[2] else 0
             price = float(data[3]) if data[3] else 0
-            vol = int(float(data[8])) if data[8] else 0
+            vol = int(round(float(data[8]) / 100)) if data[8] else 0  # Sina 成交量 股 → 手，与 kline 一致
             results[code] = {
                 "name": data[0],
                 "open": opn,
@@ -398,8 +398,8 @@ def _fetch_tencent_realtime(cfg):
             opn = float(data[5]) if data[5] else 0
             prev = float(data[4]) if data[4] else 0
             price = float(data[3]) if data[3] else 0
-            # Tencent volume: 手 → 股 (×100)
-            vol = int(float(data[6]) * 100) if data[6] else 0
+            # Tencent volume: 手（与 kline 路径一致，不再 ×100 转股）
+            vol = int(float(data[6])) if data[6] else 0
             # Tencent amount: 万元 → 元 (×10000)
             amt = float(data[37]) * 10000 if len(data) > 37 and data[37] else 0
             # high/low: guarded access, fallback to price
@@ -559,6 +559,10 @@ def _sina_batch_append(cfg, date_str, rt_prices):
     Covers both universe ETFs AND benchmark ETFs (510050/510300/510500/159915).
     DESIGN PRINCIPLE: only call this post-market (>=15:10) with confirmed close data.
     Refuses to write if current time < COOL_OFF_TIME as defense-in-depth.
+    Gap guard: an ETF whose CSV ends before the previous trading day has a hole that
+    appending only today's row would permanently skip. Such ETFs are counted as "gap"
+    (not written), so the caller falls back to the Tencent incremental backfill.
+    Returns (uni_ok, uni_gap, uni_fail, bm_ok, bm_gap, bm_fail).
     """
     BM_CODES = ("510050", "510300", "510500", "159915")
     total_count = len(cfg["universe"]) + len(BM_CODES)
@@ -566,15 +570,15 @@ def _sina_batch_append(cfg, date_str, rt_prices):
     now = datetime.now()
     if now.hour * 60 + now.minute < COOL_OFF_TIME:
         print(f"  [Sina] REFUSED: intraday data must never touch CSV (current time < 15:10)")
-        return 0, uni_count, 0, len(BM_CODES)
+        return 0, 0, uni_count, 0, 0, len(BM_CODES)
     # Validate date_str is a real date, not a time string
     if not __import__('re').match(r'^\d{4}-\d{2}-\d{2}$', str(date_str)):
         print(f"  [Sina] REFUSED: date_str is not a valid date: {date_str}")
-        return 0, uni_count, 0, len(BM_CODES)
+        return 0, 0, uni_count, 0, 0, len(BM_CODES)
     # Defense-in-depth: refuse to write non-trading-day (weekend/holiday) rows
     if not is_trading_day(datetime.strptime(str(date_str), "%Y-%m-%d")):
         print(f"  [Sina] REFUSED: {date_str} is not a trading day")
-        return 0, uni_count, 0, len(BM_CODES)
+        return 0, 0, uni_count, 0, 0, len(BM_CODES)
     # Audit log
     log_path = DATA_DIR / ".sina_write_log.txt"
     log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -583,8 +587,16 @@ def _sina_batch_append(cfg, date_str, rt_prices):
             lf.write(f"[{now.isoformat()}] date={date_str} etfs={total_count}\n")
     except Exception:
         pass
-    from quant_data_fetcher import append_csv, save_csv, DATA_DIR as QDATA_DIR
+    from quant_data_fetcher import append_csv, save_csv, get_last_date, DATA_DIR as QDATA_DIR
     import pandas as _pd
+
+    # The trading day immediately before date_str. Appending today's single row is safe
+    # only when every CSV already ends at (or after) prev_td; otherwise the hole is skipped.
+    prev_td = last_trading_day(datetime.strptime(str(date_str), "%Y-%m-%d") - timedelta(days=1))
+
+    def _has_gap(code):
+        last = get_last_date(QDATA_DIR / f"{code}_daily.csv")
+        return last is None or last < prev_td
 
     def _append_one(code, rt):
         """Append one day's Sina data to daily CSV, rebuild weekly."""
@@ -600,9 +612,12 @@ def _sina_batch_append(cfg, date_str, rt_prices):
         weekly = rebuild_weekly_from_daily(full_daily)
         save_csv(weekly, weekly_path)
 
-    uni_ok, uni_fail = 0, 0
+    uni_ok, uni_gap, uni_fail = 0, 0, 0
     for etf in cfg["universe"]:
         code = etf["code"]
+        if _has_gap(code):
+            uni_gap += 1
+            continue
         rt = rt_prices.get(code)
         if not rt or rt.get("price", 0) <= 0:
             uni_fail += 1
@@ -616,8 +631,11 @@ def _sina_batch_append(cfg, date_str, rt_prices):
 
     # BUG-061: also write benchmark ETF close to CSV (same Sina request,
     # data already in rt_prices — just wasn't being written).
-    bm_ok, bm_fail = 0, 0
+    bm_ok, bm_gap, bm_fail = 0, 0, 0
     for bm_code in BM_CODES:
+        if _has_gap(bm_code):
+            bm_gap += 1
+            continue
         rt = rt_prices.get(bm_code)
         if not rt or rt.get("price", 0) <= 0:
             bm_fail += 1
@@ -629,7 +647,7 @@ def _sina_batch_append(cfg, date_str, rt_prices):
             print(f"  [Sina] FAIL {bm_code}: {e}")
             bm_fail += 1
 
-    return uni_ok, uni_fail, bm_ok, bm_fail
+    return uni_ok, uni_gap, uni_fail, bm_ok, bm_gap, bm_fail
 
 
 _SPLIT_EVENTS = {}       # code → [events], populated once per session
@@ -913,8 +931,9 @@ def refresh_data():
     # ── Single-day Sina fast path (post-market only) ──
     # DESIGN PRINCIPLE: intraday data must NEVER touch CSV. Only post-market confirmed close.
     # Always try Sina — _fetch_sina_realtime pulls all 58 ETFs in one request.
-    # If it succeeds, gap detection below uses prev_td (yesterday) as the target, so only
-    # ETFs with multi-day gaps trigger Tencent.  If Sina fails, Tencent fills everything.
+    # _sina_batch_append guards against historical gaps: it refuses to append today's single
+    # row to any ETF whose CSV has a hole, so gapped ETFs fall through to the Tencent
+    # incremental backfill below.  If Sina fails, Tencent fills everything.
     prev_td = last_trading_day(now) if post_market else None
     if post_market and trading:
         now_minutes = now.hour * 60 + now.minute
@@ -923,20 +942,21 @@ def refresh_data():
             try:
                 rt = _fetch_sina_realtime(cfg)
                 if rt:
-                    uni_ok, uni_fail, bm_ok, bm_fail = _sina_batch_append(cfg, today_str, rt)
+                    uni_ok, uni_gap, uni_fail, bm_ok, bm_gap, bm_fail = _sina_batch_append(cfg, today_str, rt)
                     fail = uni_fail + bm_fail
-                    if fail == 0:
+                    gap = uni_gap + bm_gap
+                    if fail == 0 and gap == 0:
                         used_sina = True
                         ok = uni_ok + bm_ok
                         _reload_csv_to_cache(cfg)
                         print(f"  [Refresh] Sina fast path: {uni_ok}+{bm_ok} OK, ~2s")
                     else:
                         ok = uni_ok + bm_ok
-                        print(f"  [Refresh] Sina fast path partial: {uni_ok}+{bm_ok} OK, {fail} fail — falling back")
+                        print(f"  [Refresh] Sina fast path partial: {uni_ok}+{bm_ok} OK, {gap} gap, {fail} fail — falling back to Tencent")
+                else:
+                    print(f"  [Refresh] Sina API failed — falling back to incremental")
             except Exception as e:
                 print(f"  [Refresh] Sina fast path crashed: {e} — falling back to incremental")
-            else:
-                print(f"  [Refresh] Sina API failed — falling back to incremental")
 
     # ── Step 1: Fetch today's data (Sina fast path or intraday cache) ──
     # ── Step 2: Always check for historical gaps and fill them ──
