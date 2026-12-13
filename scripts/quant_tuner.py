@@ -2429,6 +2429,112 @@ def api_screening_last():
     return jsonify({"ok": True, "result": result})
 
 
+# ── REQ-407: ETF 市场健康度诊断 ──
+def _build_etf_health():
+    """复用筛选流数据，算 ETF 市场健康度（新发数量时序 + 规模/交易额总额与分布）。"""
+    import collections
+    listing_path = DATA_DIR / "screening" / "step3_listing_dates.json"
+    if not SCREENING_RESULT_PATH.exists() or not listing_path.exists():
+        return None
+    try:
+        result = json.loads(SCREENING_RESULT_PATH.read_text(encoding="utf-8"))
+        listing = json.loads(listing_path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+    uni = result.get("sheets", {}).get("1_full_universe", [])
+    grp = result.get("sheets", {}).get("3_group_rank", [])
+    aum = {r.get("code"): r.get("aum_yi") for r in grp if r.get("aum_yi") is not None}
+
+    def bucket(t):
+        t = t or ""
+        if any(k in t for k in ("股票", "QDII", "宽基")):
+            return "权益"
+        if any(k in t for k in ("债券", "货币", "固收")):
+            return "固收"
+        return "另类"  # 大宗/商品/期货/黄金/原油/波动率等一律视为另类
+
+    rows = []
+    for r in uni:
+        code = r.get("code", "")
+        b = bucket(r.get("type", ""))
+        rows.append({
+            "bucket": b,
+            "amount": r.get("amount_yi") or 0,
+            "aum": aum.get(code),
+            "listing": listing.get(code, ""),
+        })
+
+    by_year = collections.defaultdict(collections.Counter)
+    for r in rows:
+        if r["listing"]:
+            by_year[r["listing"][:4]][r["bucket"]] += 1
+
+    def _dist(bucket_name, key):
+        vals = sorted([float(r[key]) for r in rows
+                       if r["bucket"] == bucket_name and r[key] is not None and r[key] > 0], reverse=True)
+        if not vals:
+            return None
+        total = sum(vals)
+        n = len(vals)
+        return {
+            "total_yi": round(total, 0),
+            "top10_pct": round(sum(vals[:10]) / total * 100, 1),
+            "median": round(vals[n // 2], 1),
+            "max": round(vals[0], 1),
+            "count": n,
+        }
+
+    turnover, scale = {}, {}
+    for b in ("权益", "固收", "另类"):
+        t = _dist(b, "amount")
+        if t:
+            turnover[b] = t
+        s = _dist(b, "aum")
+        if s:
+            scale[b] = s
+
+    # 板块/主题覆盖（3_group_rank 的 cg，权益 ETF）+ 平均历史天数（成熟度）
+    cg_counter = collections.Counter()
+    equity_history = []
+    for r in grp:
+        b = bucket(r.get("type", ""))
+        cg = r.get("cg", "")
+        hd = r.get("history_days")
+        if b == "权益":
+            if cg:
+                cg_counter[cg] += 1
+            if hd:
+                equity_history.append(hd)
+
+    return {
+        "as_of": result.get("meta", {}).get("as_of"),
+        "total_etf": len(rows),
+        "by_bucket": dict(collections.Counter(r["bucket"] for r in rows)),
+        "new_listings_by_year": {y: dict(c) for y, c in sorted(by_year.items())},
+        "turnover": turnover,
+        "scale": scale,
+        "equity_cg_count": len(cg_counter),
+        "equity_cg_top": cg_counter.most_common(15),
+        "equity_avg_history_days": round(sum(equity_history) / len(equity_history), 0) if equity_history else None,
+    }
+
+
+@app.route("/api/etf_health")
+def api_etf_health():
+    guard = _require_ready()
+    if guard:
+        return guard
+    try:
+        data = _build_etf_health()
+        if data is None:
+            return jsonify({"ok": False, "error": "screening data not available"}), 404
+        data["ok"] = True
+        return jsonify(data)
+    except Exception as e:
+        return jsonify({"ok": False, "error": "{}: {}".format(type(e).__name__, e)}), 500
+
+
 # ── REQ-263a: snapshot intraday cache to disk ──
 SNAPSHOT_DIR = DATA_DIR / "intraday_snapshots"
 

@@ -5071,6 +5071,7 @@ document.addEventListener('click', function(e) {
       case 'switchRightView': switchRightView(el.dataset.view); break;
       case 'switchPage': switchPage(el.dataset.page); break;
       case 'screeningRun': screeningRun(); break;
+      case 'scrnMode': switchScrnMode(el.dataset.mode); break;
       case 'scrnSheet': scrnSheet(el.dataset.sheet); break;
       case 'switchKlineFreq': switchKlineFreq(el.dataset.freq); break;
       case 'switchKlineView': switchKlineView(el.dataset.view); break;
@@ -5215,6 +5216,115 @@ function scrnSetProgress(pct, text) {
  var txt = $id('scrn-progress-text');
  if (fill) fill.style.width = (pct || 0) + '%';
  if (txt) txt.textContent = text || '';
+}
+
+function switchScrnMode(mode) {
+ $id('scrn-view-screening').style.display = (mode === 'screening') ? '' : 'none';
+ $id('scrn-view-health').style.display = (mode === 'health') ? '' : 'none';
+ document.querySelectorAll('.scrn-modes button').forEach(function(b) {
+  b.classList.toggle('active', b.dataset.mode === mode);
+ });
+ if (mode === 'health') loadHealth();
+}
+
+async function loadHealth() {
+ var panel = $id('scrn-health-panel');
+ if (!panel) return;
+ panel.innerHTML = '<div class="placeholder-msg">加载中...</div>';
+ try {
+  var resp = await fetch('/api/etf_health');
+  if (!resp.ok) { panel.innerHTML = '<div class="placeholder-msg">健康度数据不可用（需先跑过筛选流）</div>'; return; }
+  var data = await resp.json();
+  if (!data || !data.ok) { panel.innerHTML = '<div class="placeholder-msg">' + ((data && data.error) || '错误') + '</div>'; return; }
+  renderHealth(data);
+ } catch(e) {
+  panel.innerHTML = '<div class="placeholder-msg">请求失败: ' + e.message + '</div>';
+ }
+}
+
+function renderHealth(d) {
+ var panel = $id('scrn-health-panel');
+ if (!panel) return;
+ var buckets = ['权益', '固收', '另类'];
+ var scaleEq = d.scale['权益'], turnEq = d.turnover['权益'];
+ var html = '';
+
+ // ── KPI 总览卡 ──
+ html += '<div class="scrn-h-kpis">';
+ html += hkpi('权益 ETF', (d.by_bucket['权益'] || 0), '支');
+ html += hkpi('权益规模', scaleEq ? Math.round(scaleEq.total_yi).toLocaleString() : '-', '亿');
+ html += hkpi('权益日交易额', turnEq ? Math.round(turnEq.total_yi).toLocaleString() : '-', '亿');
+ html += hkpi('板块/主题覆盖', (d.equity_cg_count != null ? d.equity_cg_count : '—'), '个');
+ html += hkpi('平均历史天数', d.equity_avg_history_days || '-', '天');
+ html += '</div>';
+
+ // ── 权益新发数量柱状图（按年） ──
+ html += '<h4>权益 ETF 新发数量（按年）</h4>';
+ var years = Object.keys(d.new_listings_by_year || {}).sort();
+ var maxV = 1;
+ years.forEach(function(y) { var v = (d.new_listings_by_year[y] || {})['权益'] || 0; if (v > maxV) maxV = v; });
+ html += '<div class="scrn-h-bars">';
+ years.forEach(function(y) {
+  var v = (d.new_listings_by_year[y] || {})['权益'] || 0;
+  var h = v ? Math.max(Math.round(v / maxV * 100), 4) : 0;
+  html += '<div class="scrn-h-bar-col" title="' + y + ' 权益 ' + v + ' 支">' +
+   '<div class="scrn-h-bar-val">' + (v || '') + '</div>' +
+   '<div class="scrn-h-bar" style="height:' + h + 'px;"></div>' +
+   '<div class="scrn-h-bar-yr">' + y + '</div></div>';
+ });
+ html += '</div>';
+
+ // ── 板块/主题覆盖 ──
+ if (d.equity_cg_top && d.equity_cg_top.length) {
+  html += '<h4>权益板块/主题覆盖（粗组 top）</h4><div class="scrn-h-cg">';
+  d.equity_cg_top.forEach(function(p) {
+   html += '<span class="scrn-h-cg-item">' + scrnEsc(p[0]) + ' <b>' + p[1] + '</b></span>';
+  });
+  html += '</div>';
+ }
+
+ // ── 规模与流动性分布 ──
+ html += '<h4>规模与流动性分布</h4>';
+ html += '<table class="scrn-health-tbl"><tr><th>分类</th><th>数量</th><th>规模总额(亿)</th><th>规模top10</th><th>规模中位(亿)</th><th>日交易额(亿)</th><th>交易top10</th></tr>';
+ buckets.forEach(function(b) {
+  var s = d.scale[b], t = d.turnover[b];
+  html += '<tr><td>' + b + '</td>' +
+   '<td>' + (s ? s.count : (t ? t.count : '-')) + '</td>' +
+   '<td>' + (s ? Math.round(s.total_yi).toLocaleString() : '-') + '</td>' +
+   '<td>' + (s ? s.top10_pct + '%' : '-') + '</td>' +
+   '<td>' + (s ? s.median : '-') + '</td>' +
+   '<td>' + (t ? Math.round(t.total_yi).toLocaleString() : '-') + '</td>' +
+   '<td>' + (t ? t.top10_pct + '%' : '-') + '</td></tr>';
+ });
+ html += '</table>';
+
+ // ── 诊断结论 ──
+ html += healthVerdict(d);
+
+ panel.innerHTML = html;
+}
+
+function hkpi(label, value, unit) {
+ return '<div class="scrn-h-kpi"><div class="scrn-h-kpi-label">' + label + '</div>' +
+  '<div class="scrn-h-kpi-value">' + value + '<span class="scrn-h-kpi-unit">' + unit + '</span></div></div>';
+}
+
+function healthVerdict(d) {
+ var eq = d.by_bucket['权益'] || 0;
+ var top10 = d.scale['权益'] ? d.scale['权益'].top10_pct : 100;
+ var cg = d.equity_cg_count;
+ var sig = [];
+ sig.push(eq >= 1000 ? ['✅', '权益 ETF ' + eq + ' 支，市场规模充足'] : ['⚠️', '权益 ETF ' + eq + ' 支，规模偏小']);
+ sig.push(top10 < 40 ? ['✅', '规模 top10 集中度 ' + top10 + '%，流动性分散'] : (top10 < 60 ? ['⚠️', '规模 top10 集中度 ' + top10 + '%，中等集中'] : ['⚠️', '规模 top10 集中度 ' + top10 + '%，高度集中']));
+ if (cg != null) {
+  sig.push(cg >= 15 ? ['✅', '覆盖 ' + cg + ' 个板块/主题，结构丰富'] : ['⚠️', '仅覆盖 ' + cg + ' 个板块/主题，结构单一']);
+ } else {
+  sig.push(['⚠️', '板块/主题覆盖数据缺失（需先跑过筛选流，并重启 Tuner 使后端生效）']);
+ }
+ var html = '<div class="scrn-h-verdict"><div class="scrn-h-verdict-title">健康度信号</div><ul>';
+ sig.forEach(function(s) { html += '<li>' + s[0] + ' ' + s[1] + '</li>'; });
+ html += '</ul></div>';
+ return html;
 }
 
 function scrnSheet(sheetKey) {
